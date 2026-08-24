@@ -31,7 +31,6 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu_amx_available = cpu_has_amx_support()
-
 if _is_cuda:
     from sglang.kernels.ops.attention.rope import apply_rope_with_cos_sin_cache_inplace
 
@@ -170,6 +169,32 @@ class MRotaryEmbedding(RotaryEmbedding):
         ):
             self.cos_sin_cache = self.cos_sin_cache.to(query.device, dtype=query.dtype)
 
+    def _apply_cos_sin(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        query_shape = query.shape
+        query = query.view(query.shape[0], -1, self.head_size)
+        query_rot = apply_rotary_emb(
+            query[..., : self.rotary_dim], cos, sin, self.is_neox_style
+        )
+        query = torch.cat((query_rot, query[..., self.rotary_dim :]), dim=-1).reshape(
+            query_shape
+        )
+
+        key_shape = key.shape
+        key = key.view(key.shape[0], -1, self.head_size)
+        key_rot = apply_rotary_emb(
+            key[..., : self.rotary_dim], cos, sin, self.is_neox_style
+        )
+        key = torch.cat((key_rot, key[..., self.rotary_dim :]), dim=-1).reshape(
+            key_shape
+        )
+        return query, key
+
     def forward_native(
         self,
         positions: torch.Tensor,
@@ -199,22 +224,24 @@ class MRotaryEmbedding(RotaryEmbedding):
                     dim=-1,
                 )
 
-        seq_len_q = query.shape[0]
-        query_shape = query.shape
-        query = query.view(seq_len_q, -1, self.head_size)
-        query_rot = query[..., : self.rotary_dim]
-        query_pass = query[..., self.rotary_dim :]
-        query_rot = apply_rotary_emb(query_rot, cos, sin, self.is_neox_style)
-        query = torch.cat((query_rot, query_pass), dim=-1).reshape(query_shape)
+        return self._apply_cos_sin(query, key, cos, sin)
 
-        seq_len_k = key.shape[0]
-        key_shape = key.shape
-        key = key.view(seq_len_k, -1, self.head_size)
-        key_rot = key[..., : self.rotary_dim]
-        key_pass = key[..., self.rotary_dim :]
-        key_rot = apply_rotary_emb(key_rot, cos, sin, self.is_neox_style)
-        key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
-        return query, key
+    def _forward_native_npu(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """NPU native fallback with only the MRoPE interleave accelerated."""
+        if positions.ndim != 2 or not self.mrope_section or not self.mrope_interleaved:
+            return self.forward_native(positions, query, key)
+
+        cos_sin = self.cos_sin_cache[positions]
+        cos, sin = cos_sin.chunk(2, dim=-1)
+        cos = apply_interleaved_rope_triton(cos, self.mrope_section)
+        sin = apply_interleaved_rope_triton(sin, self.mrope_section)
+
+        return self._apply_cos_sin(query, key, cos, sin)
 
     def forward_cpu(
         self,
@@ -284,7 +311,7 @@ class MRotaryEmbedding(RotaryEmbedding):
             fused_set_kv_buffer_arg is None
         ), "fused_set_kv_buffer_arg is not supported for npu implementation"
         if query.shape[1] > 4096:
-            return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
+            return self._forward_native_npu(positions, query, key)
         rotary_mode = "half" if self.is_neox_style else "interleave"
         mrope_section = [0, 0, 0]
         query_out, key_out = torch_npu.npu_mrope(
