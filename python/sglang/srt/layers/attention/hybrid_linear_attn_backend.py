@@ -15,6 +15,7 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     track_mamba_states_if_needed,
 )
 from sglang.srt.configs.hybrid_arch import mamba2_config
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -53,6 +54,10 @@ class MambaAttnBackendBase(AttentionBackend):
         self.req_to_token_pool: HybridReqToTokenPool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.enable_unified_memory = model_runner.server_args.enable_unified_memory
+        self.enable_npu_fused_mamba_slot_copy = (
+            str(self.device).startswith("npu")
+            and not envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.get()
+        )
         # Fused replay-prep state-indices fast path (fused_replay_state_indices):
         # requires the static hybrid pool whose v2p translate is the identity —
         # the unified pool overrides translate_mamba_indices with an allocator
@@ -825,9 +830,29 @@ class MambaAttnBackendBase(AttentionBackend):
                     forward_metadata.track_ssm_h_src
                 ].to(ssm_states.dtype, copy=False)
             if forward_metadata.track_ssm_final_src.numel() > 0:
-                ssm_states[forward_metadata.track_ssm_final_dst] = ssm_states[
-                    forward_metadata.track_ssm_final_src
-                ]
+                if (
+                    self.enable_npu_fused_mamba_slot_copy
+                    and ssm_states.ndim == 4
+                    and ssm_states.dtype == torch.bfloat16
+                    and ssm_states.is_contiguous()
+                ):
+                    from sglang.srt.hardware_backend.npu.kernel_capabilities import (
+                        get_copy_mamba_slots,
+                    )
+
+                    copy_mamba_slots = get_copy_mamba_slots()
+                else:
+                    copy_mamba_slots = None
+                if copy_mamba_slots is None:
+                    ssm_states[forward_metadata.track_ssm_final_dst] = ssm_states[
+                        forward_metadata.track_ssm_final_src
+                    ]
+                else:
+                    copy_mamba_slots(
+                        ssm_states.unsqueeze(0),
+                        forward_metadata.track_ssm_final_src,
+                        forward_metadata.track_ssm_final_dst,
+                    )
 
 
 class Mamba2AttnBackend(MambaAttnBackendBase):

@@ -99,7 +99,6 @@ logger = logging.getLogger(__name__)
 # the scheduler under load. Off by default; set SGLANG_MAMBA_DEBUG_ASSERTS=1 to
 # re-enable for debugging.
 _MAMBA_DEBUG_ASSERTS = os.environ.get("SGLANG_MAMBA_DEBUG_ASSERTS", "0") == "1"
-
 GB = 1024 * 1024 * 1024
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -972,6 +971,30 @@ class MambaPool:
                 f"(write_pos==0), got {src_wp.tolist()} for src "
                 f"{src_indices.tolist()}"
             )
+        temporal = self.mamba_cache.temporal
+        use_npu_fused_temporal_copy = (
+            _is_npu
+            and not envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.get()
+            and temporal.ndim == 5
+            and temporal.dtype == torch.bfloat16
+            and temporal.is_contiguous()
+            and src_indices.numel() > 0
+        )
+        copy_mamba_slots = None
+        if use_npu_fused_temporal_copy:
+            from sglang.srt.hardware_backend.npu.kernel_capabilities import (
+                get_copy_mamba_slots,
+            )
+
+            copy_mamba_slots = get_copy_mamba_slots()
+            use_npu_fused_temporal_copy = copy_mamba_slots is not None
+        if use_npu_fused_temporal_copy and self.debug_memory_pool:
+            overlap = set(src_indices.tolist()) & set(dst_indices.tolist())
+            assert not overlap, (
+                "NPU fused copy_from requires disjoint src/dst slots; "
+                f"overlap={sorted(overlap)}"
+            )
+
         if self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
 
@@ -982,7 +1005,6 @@ class MambaPool:
                     f"overlap={sorted(overlap)}"
                 )
             fused_copy_conv_slots(self._conv_slot_desc, src_indices, dst_indices)
-            temporal = self.mamba_cache.temporal
             if temporal.numel() > 0:
                 temporal[:, dst_indices] = temporal[:, src_indices]
         else:
@@ -990,9 +1012,10 @@ class MambaPool:
                 self.mamba_cache.conv[i][:, dst_indices] = self.mamba_cache.conv[i][
                     :, src_indices
                 ]
-            self.mamba_cache.temporal[:, dst_indices] = self.mamba_cache.temporal[
-                :, src_indices
-            ]
+            if use_npu_fused_temporal_copy:
+                copy_mamba_slots(temporal, src_indices, dst_indices)
+            else:
+                temporal[:, dst_indices] = temporal[:, src_indices]
         if self.replayssm_write_pos is not None:
             self.replayssm_write_pos[dst_indices] = 0
         # ReplaySSM spec-verify ring: a copied checkpoint has no pending ring

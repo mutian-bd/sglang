@@ -1189,8 +1189,7 @@ class Envs:
     # ===================================================================
     SGLANG_MAMBA_CONV_DTYPE = EnvStr("bfloat16")
     SGLANG_MAMBA_SSM_DTYPE = EnvStr(None)
-    # Kill-switch for the fused per-slot conv clear/copy kernel (MambaPool);
-    # falls back to the per-conv-type Python loop.
+    # Kill-switch for fused per-slot Mamba state operations.
     SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS = EnvBool(False)
     # Opt-in: on the unified radix tree, leave the matched-prefix mamba evictable
     # during decode (it is already COW'd to the request's own slot) and shrink the
