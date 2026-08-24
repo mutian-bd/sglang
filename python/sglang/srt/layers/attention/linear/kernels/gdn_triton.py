@@ -1,5 +1,8 @@
+import inspect
+
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
@@ -36,6 +39,22 @@ elif is_xpu():
     from sglang.srt.hardware_backend.xpu.kernels.fla.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update,
     )
+
+
+_ENABLE_NPU_GDN_DIRECT_STATE = envs.SGLANG_NPU_GDN_DIRECT_STATE.get()
+
+
+def _supports_npu_gdn_direct_state_api(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "initial_state_indices" in params and "inplace_final_state" in params
+
+
+_NPU_GDN_DIRECT_STATE_API_AVAILABLE = _supports_npu_gdn_direct_state_api(
+    chunk_gated_delta_rule
+)
 
 
 class TritonGDNKernel(LinearAttnKernelBase):
@@ -181,7 +200,14 @@ class TritonGDNKernel(LinearAttnKernelBase):
     ) -> tuple:
         recurrent_state = ssm_states
         recurrent_state_indices_args = {"initial_state_indices": cache_indices}
-        if is_npu():
+        if (
+            is_npu()
+            and _ENABLE_NPU_GDN_DIRECT_STATE
+            and _NPU_GDN_DIRECT_STATE_API_AVAILABLE
+            and ssm_states.is_contiguous()
+        ):
+            recurrent_state_indices_args["inplace_final_state"] = True
+        elif is_npu():
             recurrent_state = ssm_states[cache_indices]
             recurrent_state_indices_args = {}
 
